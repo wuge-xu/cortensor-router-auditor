@@ -112,9 +112,23 @@ OpenMinionConfig.from_dict(...) -> APIRuntime.from_config(config, home_root, dat
 - **Secret Scan**: `leak_guard.py` verified **0 secrets / 0 PII**.
 
 ### SDK Findings & Minimal Repros (`docs/BUILDING_BLOCKS_TESTED.md`, `docs/WHAT_WE_LEARNED.md`, `repros/`)
-1. `repros/repro_cortensor_env_override.py`: Shows `resolve_cortensor_runtime_config()` cleanly applying valid `CORTENSOR_API_URL` / `CORTENSOR_SESSION_ID` / `CORTENSOR_MAX_TOKENS` env overrides while silently falling back on `<= 0` integers without a warning.
-2. `repros/repro_tool_vs_output_type.py`: Demonstrates why separating `@tool` gathering from `output_type=BaseModel` synthesis in distinct turns prevents prose-wrapped JSON failures across providers.
-3. `repros/repro_output_type_no_schema.py`: Demonstrates that in `openminion==0.1.27`, `Agent._build_payload()` does not auto-inject `output_type.model_json_schema()` or `response_format`, explaining why explicit schema injection in `verdict_synth` prevents `AgentOutputValidationError`.
+
+#### Building Blocks Tested (OpenMinion `0.1.27`)
+| OpenMinion Building Block | How Tested | Result | Notes & Rough Edges |
+|---|---|---|---|
+| `OpenMinionConfig.from_dict` | Programmatic config construction (`echo`, `openai`, `cortensor`) | **Pass** | Requires explicit `agents` catalog and `default_agent` when multiple profiles exist. |
+| `APIRuntime.from_config` | Isolated `home_root` / `data_root` lifecycle in `tests/test_auditor.py` & `demo/` | **Pass** | Clean startup/teardown via `runtime.close()`, safe on Windows paths. |
+| `@openminion.tool(min_scope="READ_ONLY", idempotent=True)` | 3 diagnostic tools (`probe_endpoint`, `inspect_schema_budget`, `check_audit_history`) | **Pass** | Runs without blocking confirmation prompts while keeping default `WRITE_SAFE` gated. |
+| `@openminion.tool()` (`WRITE_SAFE`) + `approval_callback` | `write_audit_packet` tool in Turn 4 | **Pass** | Properly pauses/checks `approval_callback` before writing disk artifacts. |
+| `Agent(..., output_type=AuditVerdict)` | Separate synthesis turn in same `session_id` | **Pass** | Separating tool turns from `output_type` avoids JSON-in-prose wrapping on OpenAI-compatible routers. |
+| `openminion.api.subagent` (`SubagentRunContext`) | Bounded `audit_reviewer` child agent (`timeout_seconds=30`, `output_type=ReviewOpinion`) | **Pass** | Enforces isolated child context without leaking parent hidden reasoning. |
+| `CortensorProviderConfig` & `resolve_cortensor_runtime_config` | Repro `repros/repro_cortensor_env_override.py` | **Pass w/ Note** | Valid env overrides (`CORTENSOR_API_URL`, `CORTENSOR_SESSION_ID`, `CORTENSOR_MAX_TOKENS`) apply cleanly; invalid `<= 0` integers silently revert to defaults. |
+
+#### What We Learned & Actionable Feedback
+1. **Silent Fallback on Invalid `CORTENSOR_*` Env Overrides** (`repros/repro_cortensor_env_override.py`): `_positive_int_override()` in `openminion/modules/llm/providers/cortensor/config.py` returns `default` when `CORTENSOR_SESSION_ID="0"` or `CORTENSOR_MAX_TOKENS="-5"` without logging a warning. Emitting a structured warning or `doctor` check prevents silently falling back to `session_id=1`.
+2. **Splitting Tool-Calling Turns from Pydantic `output_type` Turns** (`repros/repro_tool_vs_output_type.py`): Combining `@tool` execution and `output_type=BaseModel` in a single `Agent.run()` turn increases prose-wrapped JSON failures across OpenAI-compatible and decentralized router models; separating `gatherer` (`READ_ONLY` tools) from `verdict_synth` (`output_type`) prevents failures.
+3. **`Agent(output_type=...)` Validates Client-Side Without Injecting JSON Schema** (`repros/repro_output_type_no_schema.py`): In `openminion==0.1.27`, `Agent._build_payload()` does not auto-inject `output_type.model_json_schema()` or `response_format`, causing live models (`deepseek-chat`) to invent mismatched keys (`AgentOutputValidationError`) unless the schema is explicitly injected.
+4. **Pre-Flight Tool Schema Budget Awareness for 4K/8K Routers**: Multiple Pydantic-backed tools sharing nested sub-models (e.g., `TaskCondition`) duplicate `$defs` blocks in serialized payloads; `audit_tool_schema_budget()` flags duplicate `$defs` blocks and estimates token overhead against 4K (`<= 3200`) and 8K (`<= 6400`) router budgets before live turns.
 
 ---
 
@@ -137,3 +151,35 @@ CORTENSOR_SESSION_ID=1 \
 CORTENSOR_API_KEY=<your_key> \
 python -m cortensor_router_auditor --provider cortensor --approve --out-packet examples/live_audit_packet.md
 ```
+
+---
+
+## 7. Discord `#hackathon` Share Draft (Ready to Copy-Paste)
+
+> Post in Cortensor Discord **`#hackathon`** after creating the DoraHacks BUIDL and PR (replace `<PASTE_DORAHACKS_BUIDL_URL>` and `<PASTE_PR_URL>` if PR number is assigned):
+
+```text
+Hey Cortensor builders! Sharing our Cortensor Hackathon #5 submission: **Cortensor Router Auditor** (`cortensor-router-auditor`, MIT, `openminion==0.1.27`).
+
+What it does:
+A local-first pre-flight diagnostic auditor for Cortensor routers (`/api/v2/completions`) and OpenAI-compatible gateways — probes router health & latency, audits OpenMinion `@tool` schema payloads for duplicate `$defs` bloat against 4K/8K context budgets, tracks runs in a SQLite ledger, verifies findings via a bounded `subagent` reviewer, and writes an approval-gated Markdown audit packet.
+
+Links:
+- Standalone Repo: https://github.com/wuge-xu/cortensor-router-auditor
+- Upstream PR (`cortensor/community-projects`): <PASTE_PR_URL>
+- DoraHacks BUIDL: <PASTE_DORAHACKS_BUIDL_URL>
+- Demo Video (143s 1080p MP4): https://github.com/wuge-xu/cortensor-router-auditor/blob/main/docs/demo/cortensor-router-auditor-demo.mp4
+
+Building Blocks Tested & What We Learned (3 minimal repros in `repros/`):
+- Tested `OpenMinionConfig`, `APIRuntime`, `READ_ONLY` + `WRITE_SAFE` `@tool` + `approval_callback`, separated `output_type=BaseModel` turns, `subagent`, and `CortensorProviderConfig`.
+- Learned & reproduced: (1) silent fallback on `<= 0` `CORTENSOR_SESSION_ID` / `CORTENSOR_MAX_TOKENS` overrides, (2) why splitting tool calls from `output_type` turns prevents prose-wrapped JSON errors, and (3) explicit `model_json_schema()` injection avoiding `AgentOutputValidationError` on live models.
+```
+
+---
+
+## 8. Final One-Click Human Submission Summary / 最终提交前用户一次点击汇总
+
+- **Deadline**: `2026-12-19 15:59 CST` (`07:59 UTC`)
+1. **GitHub PR (`cortensor/community-projects`)**: Open `https://github.com/cortensor/community-projects/compare/main...wuge-xu:community-projects:dev-wuge-xu-router-auditor?expand=1`, paste title & body from `PR_SUBMISSION_PACKET.md` (includes `Building Blocks Tested` and `What We Learned`), click **Create pull request**.
+2. **DoraHacks BUIDL**: Paste Sections 1–6 into the Cortensor #5 BUIDL form (video: upload `docs/demo/cortensor-router-auditor-demo.mp4` to YouTube/DoraHacks or link MP4 if accepted), verify draft, click **Submit**.
+3. **Discord `#hackathon`**: Paste Section 7 into Cortensor Discord `#hackathon` with the created BUIDL & PR URLs and confirm it is visible.
